@@ -527,9 +527,25 @@ export function init(ctx) {
   }
 
   /* ── 有效视图 ───────────────────────────────────────────── */
+  /**
+   * 视图自动切换用的稳定宽度（v1.8.9）。
+   * 直接读 `main.clientWidth` 会**随竖向滚动条是否出现而变**（经典滚动条占 15px），
+   * 而是否出现滚动条又取决于本工具算出的对比区高度、对比区高度又取决于视图 ——
+   * 于是在「宽 ≈ 阈值 ± 滚动条宽」且「高 ≈ 内容刚好溢出」时形成
+   * 「溢出 → 出滚动条 → 变窄 → 切统一视图 → 变矮 → 不出滚动条 → 变宽 → 切回并排 → 变高 → 溢出」
+   * 的死循环，表现为编辑器高度逐帧弹跳。把滚动条占宽加回去，判定即与溢出状态无关。
+   */
+  function stableMainWidth() {
+    const width = nodes.main.clientWidth || 0;
+    const scroller = nodes.main.closest(".pane__view");
+    if (!scroller) return width;
+    const scrollbar = scroller.offsetWidth - scroller.clientWidth;
+    return width + Math.max(0, Math.round(scrollbar));
+  }
+
   function effectiveView() {
     if (state.config.view !== "auto") return state.config.view;
-    const width = nodes.main.clientWidth || 0;
+    const width = stableMainWidth();
     return width >= AUTO_VIEW_MIN_WIDTH ? "side" : "unified";
   }
 
@@ -952,30 +968,39 @@ export function init(ctx) {
   /**
    * 让对比区吃满「视口内剩余高度」：页面本身不滚动，滚动只发生在编辑器内部。
    * 高度由 JS 实测（而非写死 vh 常量），因此选项折叠展开、工具栏换行都能自适应。
+   *
+   * 硬性（v1.8.9）：结果必须**与当前高度无关** —— 只用「编辑器顶边 / 视口底边 /
+   * 编辑器下方固定占用」三个量**开环**算出目标高度，绝不拿当前高度做逐帧修正。
+   * 旧实现以 `dataset.editorH` 为基准做「减去溢出量」的反馈式收敛：高度会反过来改变
+   * 「是否出现滚动条 → 容器可用宽度 → 工具条 / 面板头是否折行 → 内容高度」，反馈环在某些
+   * 窗口尺寸（宽度正在折行阈值附近、高度正卡在内容刚溢出时）下自我激励，编辑器高度就逐帧
+   * 变大变小地弹跳。改成开环计算后，写入的值本身就是不动点，不再存在迭代。
    */
   function updateEditorHeight() {
     const activeEditor = activeScroller();
     if (!activeEditor) return;
 
     const scroller = nodes.main.closest(".pane__view");
-    const bottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
-    // 面板自身的内边距 + 编辑器下方的一切（面板页脚、外边距、提示行等）都会占用滚动高度，
-    // 因此不用「逐项累加预估」，而是按实测差值一次性收敛（高度与内容底边是 1:1 关系，一次即准）
+    const viewBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
     const panel = nodes.main.closest(".tabpanel");
+    // 面板自身的内边距 + 编辑器下方的一切（面板页脚、外边距、提示行等）都会占用滚动高度，
+    // 按实测差值扣除；这个差值与被控高度无关（面板内容高 = 上方内容 + main 高 + 下方内容，
+    // 两次 rect 相减时 main 高被约掉），因此测量它不会引入反馈。
     const panelPaddingBottom = panel ? parseFloat(window.getComputedStyle(panel).paddingBottom) || 0 : 0;
     const mainRect = nodes.main.getBoundingClientRect();
-    // main 之下、面板内容底边之上还有面板页脚与外边距；其高度与编辑器高度无关，可实测后一次性扣除
     const belowMain = panel
       ? Math.max(0, Math.round(panel.getBoundingClientRect().bottom - panelPaddingBottom - mainRect.bottom))
       : 0;
-    const target = bottom - panelPaddingBottom - belowMain - 8;
+
+    const available = viewBottom - panelPaddingBottom - belowMain - 8;
+    // 编辑器顶边（含面板头、工具条、统计条）与高度无关，可直接实测
+    const target = Math.round(available - activeEditor.getBoundingClientRect().top);
+    const height = Math.max(280, Math.min(1200, target));
 
     const current = Number(nodes.main.dataset.editorH || 0);
-    const overflow = Math.round(mainRect.bottom - target);
-    const base = current || Math.round(target - activeEditor.getBoundingClientRect().top);
-    const height = Math.max(280, Math.min(1200, Math.round(base - overflow)));
-
-    if (current === height) return;
+    // 死区 2px：非整数 DPR（125% / 150%）下 rect 取整会有 ±1px 摆动，
+    // 这种差异一律不写回，否则每次重排都会把高度改 1px 并再触发下一轮重排
+    if (current && Math.abs(height - current) < 2) return;
     nodes.main.dataset.editorH = String(height);
     nodes.main.style.setProperty("--td-editor-h", `${height}px`);
   }
@@ -1969,10 +1994,21 @@ export function init(ctx) {
   /* ── 事件：视图自动切换（容器宽度，而非窗口宽度）────────── */
   let observer = null;
   if (typeof window.ResizeObserver === "function") {
+    let observedWidth = -1;
     observer = new window.ResizeObserver(() => {
-      if (state.config.view === "auto") scheduleRender();
-      // 宽度变化会改变折行结果（行高随之变化），必须重新同步行号槽；
-      // 高度变化要重新实测对比区高度；面板由隐藏变可见（0 → N）也走这里。
+      // 用「与滚动条无关」的稳定宽度做比较：外层滚动条出现/消失只让 main 变窄 15px，
+      // 并不代表视图该不该切换，更不值得整块重渲染。
+      const width = stableMainWidth();
+      // v1.8.9：视图自动切换**只**由宽度决定，因此只有宽度变化才值得整块重渲染。
+      // 高度变化多半是我们自己写 --td-editor-h 造成的自反馈（RO 观察到 main 变高），
+      // 若也走 renderAll，就会形成「改高度 → 重建 DOM → 再改高度」的逐帧抖动。
+      const widthChanged = width !== observedWidth;
+      if (widthChanged) {
+        observedWidth = width;
+        if (state.config.view === "auto") scheduleRender();
+      }
+      // 轻量重排仍每次都做（宽度变→折行结果变，需要重同步行号槽；高度变→重测对比区）；
+      // 它是 rAF 合并 + 死区保护的，重复调用不会改写高度。
       scheduleLayoutSync();
     });
     observer.observe(nodes.main);
