@@ -50,6 +50,46 @@
   margin: 0;
 }
 
+/* 「预览字号」行（v1.8.11）：独占一行，滑条 + 数字双向联动 */
+.mv-options__font {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+  flex: 1 1 100%;
+}
+
+.mv-options__font-label {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.mv-options__font-range {
+  flex: 1 1 auto;
+  min-width: 120px;
+  max-width: 220px;
+  accent-color: var(--accent);
+}
+
+.mv-options__font-number {
+  flex: none;
+  width: 64px;
+  text-align: center;
+}
+
+.mv-options__font-unit {
+  flex: none;
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+}
+
+.mv-options__font-reset {
+  flex: none;
+  padding: 2px 8px;
+  font-size: var(--fs-sm);
+}
+
 /* ── 编辑区（上）──────────────────────────────────────────── */
 
 .mv-editor {

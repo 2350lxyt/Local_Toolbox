@@ -48,7 +48,12 @@ export function init(ctx) {
     bracketColoring: true,
     autoLink: true,
     allowRawHtml: false,
+    fontSize: 0, // 0 = 跟随主题（--fs-body）；否则 12–24px（v1.8.11）
   };
+  /** 字号可调范围（px） */
+  const FONT_SIZE_MIN = 12;
+  const FONT_SIZE_MAX = 24;
+  const isFontSizeInRange = (n) => Number.isFinite(n) && n >= FONT_SIZE_MIN && n <= FONT_SIZE_MAX;
   function loadConfig() {
     try {
       const raw = window.localStorage.getItem(configKey);
@@ -58,6 +63,7 @@ export function init(ctx) {
       Object.keys(defaults).forEach((key) => {
         if (typeof parsed[key] === typeof defaults[key]) merged[key] = parsed[key];
       });
+      if (!isFontSizeInRange(merged.fontSize)) merged.fontSize = 0; // 越界值归零（跟随主题）
       return merged;
     } catch {
       return { ...defaults };
@@ -161,6 +167,64 @@ export function init(ctx) {
     children: [draftEnabledInput, dom.el("span", { text: "本地草稿" })],
   });
   dom.append(optionsBar, [draftEnabledBox, ...optionInputs.map((entry) => entry.input.parentElement)]);
+
+  /* 「预览字号」（v1.8.11）：滑条 + 数字双向联动 + 「默认」复位；0 = 跟随主题 */
+  const fontSizeRange = dom.el("input", {
+    className: "mv-options__font-range",
+    attrs: {
+      type: "range", id: `${idPrefix}-opt-fontsize`,
+      min: String(FONT_SIZE_MIN), max: String(FONT_SIZE_MAX), step: "1",
+      "aria-label": "预览字号（像素）", title: "渲染区正文字号；拖动调整，可直接键入精准值",
+    },
+  });
+  const fontSizeNumber = dom.el("input", {
+    className: "input mv-options__font-number",
+    attrs: {
+      type: "number", id: `${idPrefix}-opt-fontsize-num`,
+      min: String(FONT_SIZE_MIN), max: String(FONT_SIZE_MAX), step: "1",
+      placeholder: "默认", "aria-label": "预览字号（像素，留空跟随主题）",
+    },
+  });
+  const fontSizeReset = dom.el("button", {
+    className: "btn btn--ghost mv-options__font-reset",
+    text: "默认",
+    attrs: { type: "button", title: "恢复为跟随主题默认字号" },
+  });
+  const fontSizeLabel = dom.el("label", {
+    className: "mv-options__font-label",
+    attrs: { for: `${idPrefix}-opt-fontsize` },
+    children: [dom.el("span", { text: "预览字号" })],
+  });
+  const fontSizeRow = dom.el("div", {
+    className: "mv-options__font",
+    children: [fontSizeLabel, fontSizeRange, fontSizeNumber, dom.el("span", { className: "mv-options__font-unit", text: "px" }), fontSizeReset],
+  });
+  dom.append(optionsBar, [fontSizeRow]);
+
+  /** 把 config.fontSize 同步到滑条 / 数字框 / 渲染区（number 为空表示跟随主题） */
+  function applyFontSize() {
+    const px = config.fontSize;
+    fontSizeRange.value = String(px || 16); // 跟随主题时滑条停在 16（中性位），数字框留空
+    fontSizeNumber.value = px ? String(px) : "";
+    preview.style.fontSize = px ? `${px}px` : "";
+  }
+  function setFontSize(next) {
+    config.fontSize = isFontSizeInRange(next) ? next : 0;
+    saveConfig();
+    applyFontSize();
+  }
+  disposers.push(dom.on(fontSizeRange, "input", () => setFontSize(Number(fontSizeRange.value))));
+  disposers.push(
+    dom.on(fontSizeNumber, "change", () => {
+      const raw = Number(fontSizeNumber.value);
+      if (fontSizeNumber.value === "" || Number.isNaN(raw)) {
+        setFontSize(0); // 清空 = 跟随主题
+        return;
+      }
+      setFontSize(Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, Math.round(raw)))); // 键入越界值就近收敛
+    })
+  );
+  disposers.push(dom.on(fontSizeReset, "click", () => setFontSize(0)));
 
   const wrap = dom.el("div", { className: "mv-wrap" });
 
@@ -480,6 +544,7 @@ export function init(ctx) {
   updateEditorStats();
   renderNow();
   applyViewMode(config.viewMode);
+  applyFontSize(); // 恢复字号设置（v1.8.11）
 
   /* ── 清理函数（§9.3：注销全部监听与定时器）──────────────── */
 
