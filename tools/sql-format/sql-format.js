@@ -48,7 +48,9 @@ const CUSTOM_ID = "__custom__";
 
 export const DIALECTS = ["oracle", "postgres"];
 
-/** 两方言共用的标准 SQL 保留字基集 */
+/** 两方言共用的标准 SQL 保留字基集（v1.8.9 核对：双方都支持的词必须住这里，
+ *  否则 lintSql 会把「方言外保留字」误报 —— 如 Oracle 的 WITHIN GROUP / ROLLUP、
+ *  PostgreSQL 的 START TRANSACTION / INITIALLY DEFERRED / SKIP LOCKED 等） */
 const BASE_KEYWORDS = [
   "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BY",
   "CALL", "CASE", "CAST", "CHECK", "COLUMN", "COMMENT", "COMMIT", "CONSTRAINT",
@@ -67,28 +69,31 @@ const BASE_KEYWORDS = [
   "WHERE", "WHILE", "WINDOW", "WITH", "ZONE", "LOCAL", "WITHOUT", "PRECISION",
   "VARYING", "ANALYZE", "VACUUM", "REINDEX", "SAVEPOINT", "ISOLATION", "LEVEL",
   "READ", "WRITE", "WORK", "CASCADE", "RESTRICT", "IF", "ELSEIF", "ELSIF",
+  /* v1.8.9 由方言特有表上移：双方都支持 */
+  "WITHIN", "ESCAPE", "OVERLAPS", "CUBE", "ROLLUP", "SETS", "NOWAIT", "SKIP",
+  "LOCKED", "INCREMENT", "MINVALUE", "MAXVALUE", "CACHE", "CYCLE", "GLOBAL",
+  "TEMPORARY", "START", "CLUSTER", "INITIALLY", "IMMEDIATE", "DEFERRED",
+  "GENERATED", "ALWAYS", "IDENTITY",
 ];
 
 const ORACLE_KEYWORDS = [
-  "MINUS", "START", "CONNECT", "PRIOR", "ROWNUM", "ROWID", "DUAL", "LEVEL",
+  "MINUS", "CONNECT", "PRIOR", "ROWNUM", "ROWID", "DUAL", "LEVEL",
   "NOLOGGING", "PCTFREE", "INITRANS", "TABLESPACE", "SYNONYM", "PUBLIC",
   "PACKAGE", "BODY", "PRAGMA", "BULK", "COLLECT", "PIPELINED", "NOCOPY",
   "AUTONOMOUS_TRANSACTION", "FLASHBACK", "PURGE", "PERSISTABLE",
-  "ORGANIZATION", "SEGMENT", "MONITORING", "PARALLEL", "EXTERNAL", "GLOBAL",
-  "TEMPORARY", "MATERIALIZED", "NOCACHE", "CACHE", "NOCYCLE", "CYCLE",
-  "NOMAXVALUE", "MINVALUE", "MAXVALUE", "INCREMENT", "NOORDER", "ORDER",
-  "EXCEPTION", "INITIALLY", "IMMEDIATE", "DEFERRED", "ENABLE", "DISABLE",
+  "ORGANIZATION", "SEGMENT", "MONITORING", "PARALLEL", "EXTERNAL",
+  "MATERIALIZED", "NOCACHE", "NOCYCLE", "NOMAXVALUE", "NOVALUE", "NOORDER",
+  "EXCEPTION", "ENABLE", "DISABLE",
   "VALIDATE", "NOVALIDATE", "SYS", "SYSTEM",
 ];
 
 const POSTGRES_KEYWORDS = [
-  "ILIKE", "CONFLICT", "RETURNING", "MATERIALIZED", "SERIAL", "BIGSERIAL",
+  "ILIKE", "CONFLICT", "MATERIALIZED", "SERIAL", "BIGSERIAL",
   "SMALLSERIAL", "ARRAY", "VARIADIC", "CONCURRENTLY", "EXTENSION", "OWNED",
-  "TABLESPACE", "INHERITS", "UNLOGGED", "CLUSTER", "FREEZE", "ANALYSE",
-  "DETACH", "ATTACH", "STORED", "GENERATED", "ALWAYS", "IDENTITY", "OVERRIDING",
-  "WINDOW", "FILTER", "WITHIN", "EXCLUDE", "CURRENT", "CUBE", "ROLLUP",
-  "GROUPING", "SETS", "TABLESAMPLE", "REPEATABLE", "FOR", "SHARE", "NO",
-  "SKIP", "LOCKED", "NOWAIT", "PLACING", "OVERLAPS", "SIMILAR", "ESCAPE",
+  "TABLESPACE", "INHERITS", "UNLOGGED", "FREEZE", "ANALYSE",
+  "DETACH", "ATTACH", "STORED", "OVERRIDING",
+  "FILTER", "EXCLUDE", "CURRENT", "TABLESAMPLE", "REPEATABLE", "FOR", "SHARE",
+  "NO", "PLACING", "SIMILAR", "GROUPING",
 ];
 
 const DIALECT_EXTRA_KEYWORDS = {
@@ -120,7 +125,9 @@ const DIALECT_EXTRA_TYPES = {
   postgres: POSTGRES_TYPES,
 };
 
-/** 内置函数（按函数名大小写规则着色与改写） */
+/** 内置函数（按函数名大小写规则着色与改写）。v1.8.9 核对：TRUNC / SUBSTR / TRANSLATE /
+ *  ASCII / CHR / INITCAP / LTRIM / RTRIM / LPAD / RPAD / TO_TIMESTAMP 在两方言都存在，
+ *  上移基集，避免被 lint 误报为「另一方言专用函数」 */
 const BASE_FUNCTIONS = [
   "ABS", "AVG", "CAST", "CEIL", "CEILING", "COALESCE", "CONCAT", "COUNT",
   "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER",
@@ -128,23 +135,27 @@ const BASE_FUNCTIONS = [
   "LENGTH", "LOWER", "MAX", "MIN", "MOD", "NULLIF", "POSITION", "RANK",
   "REPLACE", "ROUND", "ROW_NUMBER", "SESSION_USER", "SIGN", "SQRT", "SUBSTRING",
   "SUM", "TRIM", "UPPER", "USER", "ROW", "GROUPING",
+  /* v1.8.9 由 Oracle 特有表上移：两方言都支持 */
+  "SUBSTR", "TRUNC", "TRANSLATE", "ASCII", "CHR", "INITCAP",
+  "LTRIM", "RTRIM", "LPAD", "RPAD", "TO_TIMESTAMP",
 ];
 
 const ORACLE_FUNCTIONS = [
-  "DECODE", "NVL", "NVL2", "INSTR", "SUBSTR", "LTRIM", "RTRIM", "LPAD",
-  "RPAD", "TO_CHAR", "TO_DATE", "TO_NUMBER", "TO_TIMESTAMP", "TRUNC",
+  "DECODE", "NVL", "NVL2", "INSTR", "TO_CHAR", "TO_DATE", "TO_NUMBER",
   "SYSDATE", "SYSTIMESTAMP", "SYS_GUID", "LISTAGG", "WM_CONCAT", "REGEXP_LIKE",
   "REGEXP_REPLACE", "REGEXP_SUBSTR", "REGEXP_INSTR", "REGEXP_COUNT", "ADD_MONTHS",
-  "LAST_DAY", "MONTHS_BETWEEN", "NEXT_DAY", "BITAND", "ASCII", "CHR", "DUMP",
-  "INITCAP", "TRANSLATE", "RAWTOHEX", "HEXTORAW", "SYS_CONTEXT", "XMLAGG",
+  "LAST_DAY", "MONTHS_BETWEEN", "NEXT_DAY", "BITAND", "DUMP",
+  "RAWTOHEX", "HEXTORAW", "SYS_CONTEXT", "XMLAGG",
 ];
 
 const POSTGRES_FUNCTIONS = [
   "NOW", "DATE_TRUNC", "DATE_PART", "STRING_AGG", "ARRAY_AGG", "JSON_AGG",
-  "JSONB_AGG", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT", "GENERATE_SERIES",
+  "JSONB_AGG", "JSONB_BUILD_OBJECT", "JSON_BUILD_OBJECT", "GENERATE_SERIES",
   "GEN_RANDOM_UUID", "SPLIT_PART", "REGEXP_MATCHES", "TO_CHAR", "TO_DATE",
-  "TO_NUMBER", "AGE", "JUSTIFY_DAYS", "LEFT", "RIGHT", "BTRIM", "CONCAT_WS",
+  "TO_NUMBER", "JUSTIFY_DAYS", "BTRIM", "CONCAT_WS",
   "PG_TYPEOF", "CURRENT_SETTING", "SET_CONFIG", "UNNEST", "COALESCE",
+  /* v1.8.9 移除 AGE / LEFT / RIGHT / POINT：与常见列名（age / left / right / point）
+     撞车，作为「方言外函数」误报率过高；按「宁可漏报」口径从比对表去掉 */
 ];
 
 const DIALECT_EXTRA_FUNCTIONS = {
@@ -782,6 +793,58 @@ const POSTGRES_ONLY_OPERATORS = new Set([
   "::", "->", "->>", "#>", "#>>", "~*", "!~", "!~*", "@>", "<@",
 ]);
 
+/** 拼写近似检查（v1.8.9，§13.5 ⑥）的比对目标：当前方言的关键字 + 内置函数全集。
+ *  数据类型不参与 —— DATE / TEXT / CHAR 等与常见列名太接近，误报率高。 */
+const TYPO_TARGETS = {};
+DIALECTS.forEach((dialect) => {
+  TYPO_TARGETS[dialect] = toSet([...KEYWORDS[dialect], ...FUNCTIONS[dialect]]);
+});
+
+/**
+ * 受限编辑距离：判断 a 与 b 是否**恰差一步**（插入 / 删除 / 替换一个字符，或相邻换位）。
+ * 只做 O(n) 的单遍比较，不实现完整 DP —— 距离 ≥ 2 一律返回 false。
+ * @returns {boolean}
+ */
+function isOneEditApart(a, b) {
+  if (a === b) return false;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  if (la === lb) {
+    /* 同长：恰一处替换，或相邻一对换位（adn ↔ and） */
+    const diffs = [];
+    for (let i = 0; i < la; i += 1) {
+      if (a[i] !== b[i]) diffs.push(i);
+      if (diffs.length > 2) return false;
+    }
+    if (diffs.length === 1) return true;
+    return (
+      diffs.length === 2 && diffs[1] === diffs[0] + 1 &&
+      a[diffs[0]] === b[diffs[1]] && a[diffs[1]] === b[diffs[0]]
+    );
+  }
+  /* 差一长：短串是长串去掉一个字符。方向敏感——**标识符比关键字多出末尾字符不算**
+     （users→USER、orders→ORDER 这类复数表名是常见合法命名）；标识符**少敲**末尾
+     或中间字符（wher→WHERE、sart→START）是真实拼写错误，仍要报 */
+  const [shorter, longer] = la < lb ? [a, b] : [b, a];
+  let i = 0;
+  let j = 0;
+  let skipped = -1;
+  while (i < shorter.length && j < longer.length) {
+    if (shorter[i] === longer[j]) {
+      i += 1;
+      j += 1;
+    } else if (skipped >= 0) {
+      return false;
+    } else {
+      skipped = j;
+      j += 1;
+    }
+  }
+  if (la > lb && (skipped === -1 || skipped === longer.length - 1)) return false;
+  return true;
+}
+
 /**
  * 轻量语法校验（v1.8.8，§13.5）：在词法级与 token 相邻级做**高置信度**检查，
  * **不做完整 SQL 解析** —— 口径是「一定有问题才报，宁可漏报、不可误报」：
@@ -791,7 +854,10 @@ const POSTGRES_ONLY_OPERATORS = new Set([
  *      且出现在**另一方言**的特有词表中 —— 带引号标识符（qident）永不参与；
  *   ④ 方言外运算符（warn）：PostgreSQL 的 `::` / `->` / `#>` 等出现在 Oracle 文本；
  *      Oracle 外连接标记 `(+)`（`(` `+` `)` 三连）出现在 PostgreSQL 文本；
- *   ⑤ 方言外绑定变量（warn）：PostgreSQL 位置参数 `$n` 出现在 Oracle 文本。
+ *   ⑤ 方言外绑定变量（warn）：PostgreSQL 位置参数 `$n` 出现在 Oracle 文本；
+ *   ⑥ 拼写近似（v1.8.9，warn）：未知标识符与**当前方言**的关键字 / 内置函数恰差一步
+ *      编辑距离（插入 / 删除 / 替换 / 相邻换位，如 adn→AND、sleect→SELECT）——
+ *      限定前缀（`x.foo`）、长度 < 3 与数据类型比对不参与。
  * 词表外的东西（用户自定义函数、未知标识符）**一律不报** —— 无法判定对错就不说话。
  * @param {Array} tokens tokenize 的结果
  * @param {string} dialect 方言（oracle / postgres）
@@ -839,6 +905,16 @@ export function lintSql(tokens, dialect) {
       } else if (foreignFunctions.has(upper)) {
         add(token, "warn", "foreign-function",
           `「${value}」是 ${otherLabel} 内置函数，${currentLabel} 没有该内置函数（若为自定义函数请忽略）。`);
+      } else if (upper.length >= 3 && !(i > 0 && list[i - 1].type === "punct" && list[i - 1].value === ".")) {
+        /* ⑥ 拼写近似（v1.8.9）：与当前方言关键字 / 内置函数恰差一步的未知标识符。
+           限定前缀（x.foo）不参与 —— 限定引用几乎总是合法的列名，误报率过高 */
+        for (const target of TYPO_TARGETS[dia]) {
+          if (isOneEditApart(upper, target)) {
+            add(token, "warn", "keyword-typo",
+              `「${value}」疑似「${target}」的拼写错误（若为合法的表 / 列 / 自定义函数名请忽略）。`);
+            break;
+          }
+        }
       }
       continue;
     }
