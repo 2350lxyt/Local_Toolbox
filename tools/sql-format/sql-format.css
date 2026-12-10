@@ -836,3 +836,40 @@
     min-width: 0;
   }
 }
+
+/* ------------------------------------------- 编辑器字号（v1.9.0，§13.5） */
+/* 滑条 + 精准数字双控件互相同步；只改 .sf-editor 的 font-size ——
+   高亮层与透明 textarea 均 font: inherit 同源继承，两层字形度量保持逐像素一致 */
+
+.sf-font-size {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+.sf-font-size__label {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sf-font-size input[type="range"] {
+  flex: 1;
+  min-width: 120px;
+  accent-color: var(--accent);
+}
+
+.sf-font-size__num {
+  width: 60px;
+  padding: 4px 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.sf-font-size__unit {
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}

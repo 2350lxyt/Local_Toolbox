@@ -1191,7 +1191,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   aliasColors: true,
   /** 语法校验（v1.8.8，§13.5）：词法级高置信度检查（未闭合字面量 / 括号配对 / 方言外词表）；**只提示，不改写**（R7 参数化） */
   lintEnabled: true,
+  /** 编辑器字号（v1.9.0，§13.5）：px，只影响显示层与透明 textarea（font: inherit 同源），
+   *  行号槽随实测行高重新对齐；不影响格式化输出（R7 参数化） */
+  editorFontSize: 13,
 });
+
+/** 编辑器字号允许范围（px）：滑条与数字输入共用同一范围 */
+const EDITOR_FONT_MIN = 10;
+const EDITOR_FONT_MAX = 26;
 
 const INDENT_STYLES = ["space", "tab"];
 const INDENT_WIDTHS = [2, 4, 8];
@@ -1219,6 +1226,7 @@ const CONFIG_KEYS = [
   "rainbowBrackets",
   "aliasColors",
   "lintEnabled",
+  "editorFontSize",
 ];
 
 function pickEnum(value, allowed, fallback) {
@@ -1231,6 +1239,13 @@ function pickBoolean(value, fallback) {
 
 function pickNumber(value, allowed, fallback) {
   return typeof value === "number" && allowed.includes(value) ? value : fallback;
+}
+
+/** 带范围收拢的整数取值：非有限数回退默认，越界夹到 [min, max] */
+function pickClampedInt(value, min, max, fallback) {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
 }
 
 /**
@@ -1261,6 +1276,12 @@ export function normalizeConfig(partial) {
     rainbowBrackets: pickBoolean(source.rainbowBrackets, DEFAULT_CONFIG.rainbowBrackets),
     aliasColors: pickBoolean(source.aliasColors, DEFAULT_CONFIG.aliasColors),
     lintEnabled: pickBoolean(source.lintEnabled, DEFAULT_CONFIG.lintEnabled),
+    editorFontSize: pickClampedInt(
+      source.editorFontSize,
+      EDITOR_FONT_MIN,
+      EDITOR_FONT_MAX,
+      DEFAULT_CONFIG.editorFontSize
+    ),
   };
 }
 
@@ -2229,6 +2250,14 @@ const TEMPLATE = `
               <input type="checkbox" id="sf-lint-enabled" />
               <span>语法校验（未闭合字面量 / 括号配对 / 方言外词表）</span>
             </label>
+            <div class="sf-font-size">
+              <label class="sf-font-size__label" for="sf-editor-font-range">编辑器字号</label>
+              <input type="range" id="sf-editor-font-range" min="10" max="26" step="1"
+                     aria-label="编辑器字号（滑条）" />
+              <input type="number" class="sf-font-size__num" id="sf-editor-font-num" min="10" max="26" step="1"
+                     aria-label="编辑器字号（像素）" />
+              <span class="sf-font-size__unit" aria-hidden="true">px</span>
+            </div>
           </div>
         </div>
       </div>
@@ -2393,6 +2422,8 @@ export function init(ctx) {
     rainbowBrackets: el("#sf-rainbow-brackets"),
     aliasColors: el("#sf-alias-colors"),
     lintEnabled: el("#sf-lint-enabled"),
+    editorFontRange: el("#sf-editor-font-range"),
+    editorFontNum: el("#sf-editor-font-num"),
     lintPanel: el("[data-lint-panel]"),
     lintSummary: el("[data-lint-summary]"),
     lintList: el("[data-lint-list]"),
@@ -2501,6 +2532,7 @@ export function init(ctx) {
       rainbowBrackets: nodes.rainbowBrackets.checked,
       aliasColors: nodes.aliasColors.checked,
       lintEnabled: nodes.lintEnabled.checked,
+      editorFontSize: Number(nodes.editorFontNum.value),
     });
   }
 
@@ -2523,6 +2555,8 @@ export function init(ctx) {
     nodes.rainbowBrackets.checked = cfg.rainbowBrackets;
     nodes.aliasColors.checked = cfg.aliasColors;
     nodes.lintEnabled.checked = cfg.lintEnabled;
+    nodes.editorFontRange.value = String(cfg.editorFontSize);
+    nodes.editorFontNum.value = String(cfg.editorFontSize);
     state.syncing = false;
   }
 
@@ -2678,6 +2712,9 @@ export function init(ctx) {
     // 彩虹括号开关落到编辑器根节点（v1.7.16）：渲染层始终产出 sf-br--N 类，
     // 是否上色只由 CSS 依据 data-rainbow 决定 —— 「选项 → 颜色」只有一处实现（§13.5）。
     if (nodes.editor) nodes.editor.dataset.rainbow = cfg.rainbowBrackets ? "on" : "off";
+    /* 编辑器字号（v1.9.0）：落在 .sf-editor 根节点 —— 高亮层与透明 textarea 都是 font: inherit，
+       同源继承保证两层的字形度量严格一致；行号槽按实测行高对齐（alignGutter），随字号自适应 */
+    if (nodes.editor) nodes.editor.style.fontSize = `${cfg.editorFontSize}px`;
 
     /* 统计 */
     const lineCount = textUtils.countLines(value);
@@ -3561,6 +3598,39 @@ export function init(ctx) {
   [nodes.clauseNewline, nodes.parenNewline, nodes.logicalIndent, nodes.rainbowBrackets, nodes.aliasColors, nodes.lintEnabled].forEach((node) => {
     bind(node, "change", () => {
       if (state.syncing) return;
+      markDirty();
+      render();
+      writeSession(readForm(), state.presetId);
+    });
+  });
+
+  /* 编辑器字号（v1.9.0）：滑条与数字输入共用一个值。
+     input 期间只改样式 + 重对齐行号槽（拖动流畅，不做全量重渲染）；change 时全量渲染并落盘 */
+  const clampFontSize = (n) =>
+    Math.min(EDITOR_FONT_MAX, Math.max(EDITOR_FONT_MIN, Math.round(Number(n) || DEFAULT_CONFIG.editorFontSize)));
+  const applyFontSizeLive = (px) => {
+    if (nodes.editor) nodes.editor.style.fontSize = `${px}px`;
+    alignGutter();
+    syncScroll();
+  };
+  bind(nodes.editorFontRange, "input", () => {
+    if (state.syncing) return;
+    nodes.editorFontNum.value = nodes.editorFontRange.value;
+    applyFontSizeLive(Number(nodes.editorFontRange.value));
+  });
+  bind(nodes.editorFontNum, "input", () => {
+    if (state.syncing) return;
+    const raw = Number(nodes.editorFontNum.value);
+    if (!Number.isFinite(raw) || raw < EDITOR_FONT_MIN || raw > EDITOR_FONT_MAX) return;
+    nodes.editorFontRange.value = String(raw);
+    applyFontSizeLive(raw);
+  });
+  [nodes.editorFontRange, nodes.editorFontNum].forEach((node) => {
+    bind(node, "change", () => {
+      if (state.syncing) return;
+      const px = clampFontSize(node.value);
+      nodes.editorFontRange.value = String(px);
+      nodes.editorFontNum.value = String(px);
       markDirty();
       render();
       writeSession(readForm(), state.presetId);
