@@ -243,7 +243,7 @@
 /* ── 渲染结果的排版（作用域限定在 .mv-preview__content 内）── */
 
 .mv-preview__content {
-  max-width: 920px;
+  /* 不设 max-width：渲染结果随渲染区全宽铺开（v1.8.6，原 920px 阅读栏宽已按所有者决策移除） */
   line-height: 1.7;
   color: var(--text-body);
   font-size: var(--fs-body);
