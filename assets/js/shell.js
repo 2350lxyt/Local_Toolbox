@@ -499,34 +499,51 @@ function renderBlockError(host, message) {
   host.prepend(box);
 }
 
-/** 已注入过的工具私有样式（按绝对地址去重） */
-const injectedStyles = new Set();
+/** 工具私有样式的加载 Promise（按绝对地址去重，所有实例共享同一次加载） */
+const toolStyleLoads = new Map();
 
 /**
- * 按需注入工具私有样式。
+ * 按需注入工具私有样式，并在加载完成（或失败降级）后 resolve。
  * 标签工作台会在同一页面里同时挂载多个工具，工具的私有 CSS 因此不能再只依赖
  * 「工具页 `<head>` 里的 `<link>`」，而要按 `ToolRecord.styles` 注入（docs/DESIGN.md §9.2 / §9.5）。
  * 工具独立页中同址样式已存在，这里会自动跳过。
  * @param {Object} tool 注册表中的工具记录
+ * @returns {Promise<boolean[]>} 每份样式是否已可用；加载失败只告警，不阻断工具功能
  */
 function ensureToolStyles(tool) {
   const styles = Array.isArray(tool.styles) ? tool.styles : [];
-  styles.forEach((relativePath) => {
+  return Promise.all(styles.map((relativePath) => {
     const href = toSiteUrl(relativePath);
-    if (injectedStyles.has(href)) return;
-    injectedStyles.add(href);
+    if (toolStyleLoads.has(href)) return toolStyleLoads.get(href);
 
-    const exists = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).some(
+    const existing = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).find(
       (link) => link.href === href
     );
-    if (exists) return;
-
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = href;
-    link.dataset.toolStyle = tool.id;
-    document.head.appendChild(link);
-  });
+    let loaded;
+    if (existing) {
+      loaded = existing.sheet
+        ? Promise.resolve(true)
+        : new Promise((resolve) => {
+            existing.addEventListener("load", () => resolve(true), { once: true });
+            existing.addEventListener("error", () => resolve(false), { once: true });
+          });
+    } else {
+      loaded = new Promise((resolve) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.dataset.toolStyle = tool.id;
+        link.addEventListener("load", () => resolve(true), { once: true });
+        link.addEventListener("error", () => {
+          console.warn(`[toolbox] 工具样式加载失败：${relativePath}`);
+          resolve(false);
+        }, { once: true });
+        link.href = href;
+        document.head.appendChild(link);
+      });
+    }
+    toolStyleLoads.set(href, loaded);
+    return loaded;
+  }));
 }
 
 /**
@@ -541,9 +558,12 @@ function ensureToolStyles(tool) {
 async function loadToolModule(tool, host, instance) {
   if (!tool.entry) throw new Error(`工具「${tool.name}」未配置处理模块（entry）。`);
 
-  ensureToolStyles(tool);
-
-  const module = await import(/* @vite-ignore */ toSiteUrl(tool.entry));
+  // 样式与模块并行下载，但必须等样式就绪后再 init：工具初始化时会测量布局/行高，
+  // 不能让首次测量发生在私有 CSS 尚未应用时（慢网络下会出现闪烁与几何偏差）。
+  const [module] = await Promise.all([
+    import(/* @vite-ignore */ toSiteUrl(tool.entry)),
+    ensureToolStyles(tool),
+  ]);
   if (typeof module.init !== "function") {
     throw new Error(`模块 ${tool.entry} 未导出 init(ctx) 函数`);
   }

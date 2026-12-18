@@ -2466,6 +2466,16 @@ export function init(ctx) {
     highlightDisabled: false,
     syncing: false,
     removeArmed: false,
+    /** 渲染缓存都归实例所有；文本/方言/校验选项变化才使词法缓存失效，纯光标移动直接复用 */
+    bufferCache: null,
+    lexicalCache: null,
+    tokenVersion: 0,
+    findCache: null,
+    paintCache: { key: "", lineHtml: null },
+    appliedLineHtml: null,
+    lintPanelSignature: "",
+    lastRenderedFont: null,
+    lastDraftSaved: null,
   };
 
   const timers = { status: 0, remove: 0, copy: 0 };
@@ -2715,10 +2725,27 @@ export function init(ctx) {
     /* 编辑器字号（v1.9.0）：落在 .sf-editor 根节点 —— 高亮层与透明 textarea 都是 font: inherit，
        同源继承保证两层的字形度量严格一致；行号槽按实测行高对齐（alignGutter），随字号自适应 */
     if (nodes.editor) nodes.editor.style.fontSize = `${cfg.editorFontSize}px`;
+    const fontChanged = state.lastRenderedFont !== cfg.editorFontSize;
+    state.lastRenderedFont = cfg.editorFontSize;
 
-    /* 统计 */
-    const lineCount = textUtils.countLines(value);
-    const charCount = textUtils.countChars(value);
+    /* 统计与行首表只随文本变化重算；选区/括号/搜索等画布更新直接复用 */
+    const bufferChanged = !state.bufferCache || state.bufferCache.value !== value;
+    if (bufferChanged) {
+      const lineStarts = [0];
+      for (let index = 0; index < value.length; index += 1) {
+        if (value.charCodeAt(index) === 10) lineStarts.push(index + 1);
+      }
+      state.bufferCache = {
+        value,
+        lineStarts,
+        lineCount: textUtils.countLines(value),
+        charCount: textUtils.countChars(value),
+        version: (state.bufferCache ? state.bufferCache.version : 0) + 1,
+      };
+    }
+    const buffer = state.bufferCache;
+    const lineCount = buffer.lineCount;
+    const charCount = buffer.charCount;
     nodes.statLines.textContent = String(lineCount);
     nodes.statChars.textContent = String(charCount);
     nodes.editorMeta.textContent = `${lineCount} 行 · ${charCount} 字符`;
@@ -2731,18 +2758,15 @@ export function init(ctx) {
     }
 
     /* 行首偏移表：供光标定位与滚动定位使用 */
-    const lineStarts = [0];
-    for (let index = 0; index < value.length; index += 1) {
-      if (value.charCodeAt(index) === 10) lineStarts.push(index + 1);
-    }
-    state.lineStarts = lineStarts.length > 0 ? lineStarts : [0];
+    state.lineStarts = buffer.lineStarts;
 
     /* 高亮开关 */
     const disabled = value.length > MAX_HIGHLIGHT_CHARS;
     state.highlightDisabled = disabled;
     nodes.tooLarge.hidden = !disabled;
 
-    /* 词法与标记 */
+    /* 词法与标记：token / 别名 / 校验 / 括号配对只依赖文本与三个相关配置。
+       它们缓存到实例状态；仅移动光标、选词或搜索定位时不重新分词、校验或配对。 */
     const findQuery = nodes.find.hidden ? "" : nodes.findInput.value;
     if (disabled) {
       state.tokens = [];
@@ -2754,49 +2778,119 @@ export function init(ctx) {
       state.aliasMarks = [];
       state.lintDiags = [];
     } else {
-      state.tokens = tokenize(value, cfg.dialect);
-      /* 表别名配色（v1.8.6）：分析在 tokenize 之后做，复用同一份 token 流，不二次扫描文本 */
-      state.aliasMarks = cfg.aliasColors ? analyzeAliases(state.tokens).marks : [];
-      /* 语法校验（v1.8.8）：把诊断写回对应 token（`lint` 属性），渲染层据此加下划线类；
-         token 对象每次 tokenize 都是新对象，写回不会跨渲染残留 */
-      if (cfg.lintEnabled) {
-        state.lintDiags = lintSql(state.tokens, cfg.dialect);
-        const byStart = new Map(state.lintDiags.map((diag) => [diag.start, diag.severity]));
-        state.tokens.forEach((token) => {
-          const severity = byStart.get(token.start);
-          if (severity) token.lint = severity;
-        });
-      } else {
-        state.lintDiags = [];
+      let lexicon = state.lexicalCache;
+      if (
+        !lexicon ||
+        lexicon.value !== value ||
+        lexicon.dialect !== cfg.dialect ||
+        lexicon.lintEnabled !== cfg.lintEnabled
+      ) {
+        const tokens = tokenize(value, cfg.dialect);
+        let lintDiags = [];
+        if (cfg.lintEnabled) {
+          lintDiags = lintSql(tokens, cfg.dialect);
+          const byStart = new Map(lintDiags.map((diag) => [diag.start, diag.severity]));
+          tokens.forEach((token) => {
+            const severity = byStart.get(token.start);
+            if (severity) token.lint = severity;
+          });
+        }
+        const bracketInfo = buildBracketPairs(tokens);
+        state.tokenVersion += 1;
+        lexicon = {
+          value,
+          dialect: cfg.dialect,
+          lintEnabled: cfg.lintEnabled,
+          tokens,
+          lintDiags,
+          // 别名配色开关只是「是否采用」这份结果；分析本身随文本只做一次
+          aliasMarks: analyzeAliases(tokens).marks,
+          bracketPairs: bracketInfo.pairs,
+          bracketTokens: tokens.filter(
+            (token) =>
+              token.type === "punct" && (BRACKET_PAIRS[token.value] || BRACKET_CLOSERS[token.value])
+          ),
+          version: state.tokenVersion,
+        };
+        state.lexicalCache = lexicon;
       }
-      const bracketInfo = buildBracketPairs(state.tokens);
-      state.bracketPairs = bracketInfo.pairs;
-      state.bracketTokens = state.tokens.filter(
-        (token) =>
-          token.type === "punct" && (BRACKET_PAIRS[token.value] || BRACKET_CLOSERS[token.value])
-      );
-      state.matches = findMatches(value, findQuery, {
-        caseSensitive: nodes.findCase.checked,
-        wholeWord: nodes.findWord.checked,
-      });
+      state.tokens = lexicon.tokens;
+      state.lintDiags = lexicon.lintDiags;
+      state.aliasMarks = cfg.aliasColors ? lexicon.aliasMarks : [];
+      state.bracketPairs = lexicon.bracketPairs;
+      state.bracketTokens = lexicon.bracketTokens;
+
+      // 搜索命中只依赖文本 + 查询词 + 两个查询选项；翻到下一处不重新全文搜索。
+      let findCache = state.findCache;
+      if (
+        !findCache ||
+        findCache.value !== value ||
+        findCache.query !== findQuery ||
+        findCache.caseSensitive !== nodes.findCase.checked ||
+        findCache.wholeWord !== nodes.findWord.checked
+      ) {
+        findCache = {
+          value,
+          query: findQuery,
+          caseSensitive: nodes.findCase.checked,
+          wholeWord: nodes.findWord.checked,
+          matches: findMatches(value, findQuery, {
+            caseSensitive: nodes.findCase.checked,
+            wholeWord: nodes.findWord.checked,
+          }),
+        };
+        state.findCache = findCache;
+      }
+      state.matches = findCache.matches;
       if (state.matchIndex >= state.matches.length) state.matchIndex = state.matches.length - 1;
       if (state.matchIndex < 0 && state.matches.length > 0) state.matchIndex = 0;
     }
     updateFindCount(findQuery);
     updateLintPanel();
 
-    /* 高亮层：整层一次赋值，逐逻辑行分块 */
-    const lineHtml = disabled
-      ? value.split("\n").map((line) => escapeHtml(line))
-      : renderHighlightLines(value, state.tokens, composeMarks(), escapeHtml);
-
-    let html = "";
-    for (let index = 0; index < lineHtml.length; index += 1) {
-      html += `<span class="sf-line">${lineHtml[index]}</span>`;
+    /* 高亮层：按「词法版本 + 覆盖标记」做画布缓存。
+       光标在普通位置移动时标记没变，直接复用上次的逐行 HTML；标记改变时只生成字符串，
+       再按逻辑行与已应用的 HTML 比较，仅 innerHTML 更新真正变化的行（不再整层替换）。 */
+    let lineHtml;
+    if (disabled) {
+      const paintKey = `off:${buffer.version}`;
+      if (state.paintCache.key !== paintKey || !state.paintCache.lineHtml) {
+        state.paintCache = {
+          key: paintKey,
+          lineHtml: value.split("\n").map((line) => escapeHtml(line)),
+        };
+      }
+      lineHtml = state.paintCache.lineHtml;
+    } else {
+      const marks = composeMarks();
+      const marksKey = marks.map((mark) => `${mark.start}:${mark.end}:${mark.className}`).join("|");
+      const paintKey = `${state.tokenVersion}:${marksKey}`;
+      if (state.paintCache.key !== paintKey || !state.paintCache.lineHtml) {
+        state.paintCache = {
+          key: paintKey,
+          lineHtml: renderHighlightLines(value, state.tokens, marks, escapeHtml),
+        };
+      }
+      lineHtml = state.paintCache.lineHtml;
     }
-    nodes.highlight.innerHTML = html;
 
-    /* 行号槽：仅在行数变化时重建 DOM，高度每次重新对齐 */
+    const applied = state.appliedLineHtml;
+    const lineElements = nodes.highlight.children;
+    if (applied && applied.length === lineHtml.length && lineElements.length === lineHtml.length) {
+      for (let index = 0; index < lineHtml.length; index += 1) {
+        if (applied[index] !== lineHtml[index]) lineElements[index].innerHTML = lineHtml[index];
+      }
+    } else {
+      let html = "";
+      for (let index = 0; index < lineHtml.length; index += 1) {
+        html += `<span class="sf-line">${lineHtml[index]}</span>`;
+      }
+      nodes.highlight.innerHTML = html;
+    }
+    state.appliedLineHtml = lineHtml;
+
+    /* 行号槽：仅在行数变化时重建 DOM；高度只在文本/字号/行数变化时重对齐 */
+    let gutterRebuilt = false;
     if (state.gutterLines !== lineHtml.length) {
       let numbers = "";
       for (let index = 0; index < lineHtml.length; index += 1) {
@@ -2804,10 +2898,15 @@ export function init(ctx) {
       }
       nodes.gutterWrap.innerHTML = numbers;
       state.gutterLines = lineHtml.length;
+      gutterRebuilt = true;
     }
-    alignGutter();
+    if (bufferChanged || fontChanged || gutterRebuilt) alignGutter();
     updateCursorStat();
-    draftUtils.saveDraft(tool.id, serial, "input", value);
+    // 光标/选区移动会反复走 render()，但草稿只在文本真的变化时写，避免重复整份写 sessionStorage。
+    if (state.lastDraftSaved !== value) {
+      draftUtils.saveDraft(tool.id, serial, "input", value);
+      state.lastDraftSaved = value;
+    }
     syncScroll();
   }
 
@@ -2919,6 +3018,9 @@ export function init(ctx) {
   /** 有问题才出现；摘要行 + 条目列表（行:列 + 消息），点击条目定位到编辑区对应 token。 */
   function updateLintPanel() {
     if (!nodes.lintPanel) return;
+    const signature = `${state.tokenVersion}:${state.highlightDisabled ? "off" : "on"}`;
+    if (state.lintPanelSignature === signature) return;
+    state.lintPanelSignature = signature;
     const diags = state.highlightDisabled ? [] : state.lintDiags;
     const show = diags.length > 0;
     nodes.lintPanel.hidden = !show;

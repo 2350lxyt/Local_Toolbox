@@ -608,6 +608,8 @@ export function init(ctx) {
     /** 复制时是否附上「结果」列（v1.7.38）。纯视图偏好，不落盘、不进历史 —— 关掉页面即复位。 */
     copyWithResult: false,
     armed: { clearFormula: false, clearHistory: false, deleteId: "" },
+    /** 上一次整表构表的形状（变量顺序 + 行数）；形状不变时只做增量刷新 */
+    tableShape: null,
   };
 
   /* ── 存储：读写与降级 ─────────────────────────────────── */
@@ -951,7 +953,34 @@ export function init(ctx) {
     if (!hasVariables) {
       nodes.tableHead.innerHTML = "";
       nodes.tableBody.innerHTML = "";
+      state.tableShape = null;
       if (nodes.rangeFrame) nodes.rangeFrame.hidden = true;
+      return;
+    }
+
+    const tableSignature = JSON.stringify([state.variables.map((variable) => variable.name), state.rows.length]);
+    if (state.tableShape === tableSignature && nodes.tableBody.children.length === state.rows.length) {
+      // 公式改动但列/行结构没变：复用整张 DOM，只回写外部数据可能预填的值并刷新每行结果。
+      // 这避免为 200×40 的上限表反复解析上万个 <input> 的整表 HTML。
+      for (let rowIndex = 0; rowIndex < state.rows.length; rowIndex += 1) {
+        const rowNode = nodes.tableBody.children[rowIndex];
+        const row = state.rows[rowIndex];
+        for (let column = 0; column < state.variables.length; column += 1) {
+          const holder = rowNode.children[column + 1];
+          const cell = holder && holder.querySelector("[data-cell]");
+          if (!cell) continue;
+          const raw = row.cells[state.variables[column].name];
+          const next = raw === undefined || raw === null ? "" : String(raw);
+          if (cell.value !== next) cell.value = next;
+        }
+        const selected = rowIndex === state.selectedRow;
+        rowNode.classList.toggle("is-selected", selected);
+        const pick = rowNode.querySelector(".fc-pick");
+        if (pick) pick.setAttribute("aria-pressed", String(selected));
+        refreshRow(rowIndex);
+      }
+      clampSelection();
+      paintSelection();
       return;
     }
 
@@ -1008,6 +1037,7 @@ export function init(ctx) {
         );
       })
       .join("");
+    state.tableShape = tableSignature;
 
     // 整表重建后按索引重新套选区（选区是纯视图状态，不随 DOM 重建丢失；§16.14）
     clampSelection();
@@ -1018,16 +1048,18 @@ export function init(ctx) {
   function refreshRow(index) {
     const evaluation = state.evaluations[index];
     const result = resultCellText(evaluation);
-    const node = nodes.tableBody.querySelector(`[data-result="${index}"]`);
+    const rowNode = nodes.tableBody.children[index];
+    if (!rowNode) return;
+    const node = rowNode.querySelector("[data-result]");
     if (node) {
       node.textContent = result.text;
       node.className = `fc-result ${result.tone}`.trim();
     }
     state.variables.forEach((variable, column) => {
-      const cell = nodes.tableBody.querySelector(`[data-cell="${index}:${column}"]`);
-      if (!cell) return;
-      const holder = cell.closest(".fc-cell");
+      const holder = rowNode.children[column + 1];
+      const cell = holder && holder.querySelector("[data-cell]");
       if (!holder) return;
+      if (!cell) return;
       const invalid =
         evaluation && evaluation.kind === "invalid" && evaluation.invalid.some((item) => item.name === variable.name);
       holder.classList.toggle("is-invalid", Boolean(invalid));

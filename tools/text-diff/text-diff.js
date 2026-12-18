@@ -25,9 +25,9 @@ import {
   MAX_FOLD_RENDER_ROWS,
   MAX_HIGHLIGHT_CHARS,
   VIEW_VALUES,
+  buildInlineDiffMap,
   configEquals,
   diffLines,
-  diffWords,
   findMatches,
   foldRows,
   normalizeConfig,
@@ -39,8 +39,6 @@ import { LANGUAGE_LIST, LANGUAGES, detectLanguage, mergeSegments, tokenizeLines 
 const CONFIG_KEY = "toolbox:text-diff:config";
 const DEBOUNCE_MS = 180;
 const STATUS_CLEAR_MS = 4000;
-/** 单次渲染最多做多少行的词级细化（避免超大差异把渲染拖慢） */
-const MAX_WORD_DIFF_ROWS = 600;
 /**
  * 差异缩略图宽度（px）。
  * 实际宽度由 CSS 决定（`.td-minimap { width: 14px }`，CSS 无法引用 JS 常量），
@@ -384,6 +382,9 @@ export function init(ctx) {
     config: normalizeConfig(readStoredConfig()),
     text: { left: "", right: "" },
     result: null,
+    /** 一轮文本/选项计算对应一份语义缓存；仅搜索、当前差异块、折叠开合不得使其失效 */
+    semanticCache: { inline: null, base: { left: null, right: null } },
+    inlineBudgetDegraded: false,
     model: { left: null, right: null },
     rowOfLine: { left: [], right: [] },
     lineOfRow: { left: [], right: [] },
@@ -559,11 +560,17 @@ export function init(ctx) {
     timers.debounce = window.setTimeout(compute, DEBOUNCE_MS);
   }
 
+  function invalidateSemanticCache() {
+    state.semanticCache = { inline: null, base: { left: null, right: null } };
+    state.inlineBudgetDegraded = false;
+  }
+
   function compute() {
     clearTimer("debounce");
     // 只在「进入降级」的那一刻播报一次。此前每次重算都调 setStatus，
     // 降级状态下连续输入会把同一条提示反复重置、永不消失（统计条已有常驻标记）。
     const wasDegraded = state.result ? state.result.degraded === true : false;
+    invalidateSemanticCache();
     state.result = diffLines(state.text.left, state.text.right, state.config);
     if (state.result.degraded && !wasDegraded) setStatus(state.result.reason, "warn");
     scheduleRender();
@@ -578,33 +585,42 @@ export function init(ctx) {
   }
 
   /* ── 行模型：把差分行映射回两侧原始行 ───────────────────── */
-  function buildSideModel(side) {
+
+  /**
+   * 行内差异按「对齐修改行」只算一次，左右两侧共享同一份结果与预算。
+   * 缓存随 compute() 失效；搜索、当前命中、折叠开合复用缓存，不重新做词级 Myers。
+   */
+  function ensureInlineHighlights() {
+    if (state.semanticCache.inline) return state.semanticCache.inline;
+    const leftLines = splitText(state.text.left).lines.map((line) => line.text);
+    const rightLines = splitText(state.text.right).lines.map((line) => line.text);
+    const built = buildInlineDiffMap(state.result.rows, leftLines, rightLines, state.config);
+    state.semanticCache.inline = built;
+    state.inlineBudgetDegraded = built.budget.exhausted === true;
+    return built;
+  }
+
+  /** 静态模型只依赖文本与对比选项；搜索命中作为派生数据另行附加。 */
+  function buildStaticModel(side) {
     const other = side === "left" ? "right" : "left";
     const source = state.text[side];
     const lines = splitText(source).lines.map((line) => line.text);
-    const otherLines = splitText(state.text[other]).lines.map((line) => line.text);
     const kinds = new Array(lines.length).fill("same");
     const rowOfLine = new Array(lines.length).fill(0);
     const lineOfRow = new Array(state.result.rows.length).fill(null);
     const wordSegments = new Map();
-
-    let wordBudget = MAX_WORD_DIFF_ROWS;
+    const inline = ensureInlineHighlights();
 
     state.result.rows.forEach((row, rowIndex) => {
       const ownIndex = side === "left" ? row.left : row.right;
-      const otherIndex = side === "left" ? row.right : row.left;
       if (ownIndex !== null) {
         rowOfLine[ownIndex] = rowIndex;
         lineOfRow[rowIndex] = ownIndex;
         if (row.kind !== "same") kinds[ownIndex] = row.kind;
       }
 
-      if (row.kind !== "modify" || ownIndex === null || otherIndex === null) return;
-      if (!state.config.inlineHighlight || wordBudget <= 0) return;
-      wordBudget -= 1;
-      const ownLine = lines[ownIndex] === undefined ? "" : lines[ownIndex];
-      const otherLine = otherLines[otherIndex] === undefined ? "" : otherLines[otherIndex];
-      const pair = side === "left" ? diffWords(ownLine, otherLine, state.config) : diffWords(otherLine, ownLine, state.config);
+      if (row.kind !== "modify" || ownIndex === null) return;
+      const pair = inline.map.get(rowIndex);
       if (!pair) return;
       wordSegments.set(ownIndex, side === "left" ? pair.left : pair.right);
     });
@@ -617,10 +633,19 @@ export function init(ctx) {
       tokens = tokenizeLines(lines, languageId);
     }
 
+    return { side, lines, kinds, rowOfLine, lineOfRow, wordSegments, tokens, other, metrics };
+  }
+
+  function buildSideModel(side) {
+    let base = state.semanticCache.base[side];
+    if (!base) {
+      base = buildStaticModel(side);
+      state.semanticCache.base[side] = base;
+    }
     const term = nodes.searchInput[side].value;
     const matches = term
       ? findMatches(
-          source,
+          state.text[side],
           term,
           Object.assign({}, state.config, {
             searchCaseSensitive: nodes.searchCase[side].checked,
@@ -634,7 +659,7 @@ export function init(ctx) {
       hitsByLine.get(hit.line).push({ start: hit.start, end: hit.end, index });
     });
 
-    return { side, lines, kinds, rowOfLine, lineOfRow, wordSegments, tokens, hitsByLine, matches };
+    return { ...base, hitsByLine, matches };
   }
 
   /* ── 渲染：片段 → HTML ──────────────────────────────────── */
@@ -836,7 +861,8 @@ export function init(ctx) {
     const auto = state.config.language === "auto";
     nodes.summary.textContent =
       `相似度 ${percent}%（口径：相同 ${stats.same} 行 ÷ 较大侧 ${stats.base} 行）` +
-      (language ? ` · 代码高亮：${languageLabel(language)}${auto ? "（自动识别）" : ""}` : "");
+      (language ? ` · 代码高亮：${languageLabel(language)}${auto ? "（自动识别）" : ""}` : "") +
+      (state.inlineBudgetDegraded ? " · 行内细化预算已用尽，后续修改行按整行高亮" : "");
   }
 
   function renderNav() {
@@ -1293,9 +1319,27 @@ export function init(ctx) {
     renderStats();
     renderNav();
     renderSearchBars();
-    renderEditor("left");
-    renderEditor("right");
-    renderReadOnly();
+    // 只构建当前有效视图：隐藏的并排编辑器 / 只读渲染不再每轮生成整份 DOM。
+    // 切回另一视图时本函数会重渲染它，因此无需在隐藏时保留可丢弃的旧节点。
+    if (!nodes.split.hidden) {
+      renderEditor("left");
+      renderEditor("right");
+    } else {
+      nodes.gutter.left.replaceChildren();
+      nodes.layer.left.replaceChildren();
+      nodes.gutter.right.replaceChildren();
+      nodes.layer.right.replaceChildren();
+      state.gutterSyncWidth.left = -1;
+      state.gutterSyncWidth.right = -1;
+    }
+    if (!nodes.rendered.hidden) {
+      renderReadOnly();
+    } else {
+      nodes.renderedGutter.replaceChildren();
+      nodes.renderedLayer.replaceChildren();
+      state.foldGaps = [];
+      state.gutterSyncWidth.rendered = -1;
+    }
     // 顺序要紧：先按实测高度把对比区定下来，再同步行号槽行高、最后排布缩略图
     updateEditorHeight();
     syncGutterHeights(true);
@@ -1878,6 +1922,7 @@ export function init(ctx) {
   ["left", "right"].forEach((side) => {
     bind(nodes.input[side], "input", () => {
       state.text[side] = nodes.input[side].value;
+      invalidateSemanticCache();
       state.currentBlock = -1;
       scheduleDraftSave();
       scheduleCompute();

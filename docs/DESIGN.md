@@ -4,9 +4,25 @@
 > 后续任何功能调整都必须先比对本文档；若确需改变既定设计，**必须先更新本文档并写明变更理由**，再改动代码。
 > 提交信息的正文中请引用相关章节（例如 `refs docs/DESIGN.md §10.3`）。
 
-- 文档版本：1.8.12
-- 最近更新：2026-12-10
+- 文档版本：1.8.13
+- 最近更新：2026-12-18
 - 对应代码版本：v0.1.0
+
+> **v1.8.13 变更摘要（A/B 级 · 大输入性能、渲染缓存与工具样式加载顺序）**：
+> ① **《文本对比》行内细化改为真正的成本预算**：新增单次词级差异距离上限 `MAX_WORD_DIFF_DISTANCE = 800`；
+> 每轮渲染以 `MAX_INLINE_WORD_DIFF_ROWS = 600`、`MAX_INLINE_WORD_DIFF_CHARS = 400000`、
+> `MAX_INLINE_WORD_DIFF_WORK = 8000000` 建一份**左右共享**的预算，Myers 按实际工作量扣减，耗尽即停止细化并退化为整行高亮；
+> 统计条常驻说明。静态展示模型按文本/选项缓存，搜索、命中切换与折叠开合不重跑词级差异或语法着色；
+> 只构建当前有效视图（隐藏的并排/只读 DOM 不再每轮生成）。**理由**：旧实现只按 600 行限额，600 行 × 2000 字符的合法输入可让单侧词级差异跑约 12 秒；
+> 现在同样输入全轮共用测试机约 25ms（纯 JS，仅作回归基准，不是端到端帧耗）。
+> ② **《SQL 格式化》词法/搜索/画布三层缓存**：文本、方言、校验开关未变时不重新 `tokenize` / 校验 / 括号配对；
+> 搜索词与选项未变时不重新 `findMatches`；普通光标移动标记未变时复用逐行 HTML，标记改变时只按行更新真正变化的 `.sf-line`；
+> 统计、草稿写入与行号高度对齐只在文本/字号等必要变化时执行。**理由**：旧实现每次 `keyup`/`mouseup`/`select` 都会全文重算并整层替换高亮 DOM。
+> ③ **《公式计算器》变量表增量刷新**：变量顺序与行数未变时复用整张表的 DOM，只回写外部数据可能预填的值并刷新每行结果/非法态/公式取值标注，不再整表重建上万个输入框。
+> ④ **工具私有样式加载完成后再 `init()`**：外壳并行加载样式与模块，等待 `<link>` 加载（失败告警降级）后才初始化工具，
+> 避免慢网络下首次布局测量落在私有 CSS 生效之前。
+> ⑤ **首页 `FIG.01` 焦橙箭头一次性描线入场**（仅 `stroke-dashoffset`，约 420ms，`prefers-reduced-motion` 下瞬时完成）；
+> 不循环、不在标签切换时重播。受影响的规范：§6 / §13.6 / §15.3 / §15.5 / §15.10 / §15.12 / §16.9 / 附录 B。
 
 > **v1.8.12 变更摘要（B 级 · 《SQL 格式化》新增「编辑器字号」调整项）**：
 > ① **「显示」组新增「编辑器字号」行（`editorFontSize`，默认 13px = `--fs-sm`，范围 10–26 步进 1）**：
@@ -1615,7 +1631,8 @@ SQL、结果数值、日期范围）；**不得用于中文说明句与中文标
 | 键盘 | 主操作绑定 `Ctrl/Cmd + Enter`；`Esc` 依次关闭最上层的内联面板 / 清除错误提示 |
 | 焦点 | 打开内联表单后自动聚焦并全选 |
 | 手动合并的定位 | 手动触发主操作（主按钮 / `Ctrl/Cmd + Enter`）且结果非空时，若**输出面板底部**（含「复制结果」）超出视口，则平滑滚动使其进入视口（底部留 24px 余量）；**已完整可见时不得滚动**（避免无谓跳动）；`prefers-reduced-motion: reduce` 下改为瞬时定位 |
-| 动效 | 仅用透明度与位移，时长 120~320ms；`prefers-reduced-motion: reduce` 下全部退化为无动画 |
+| 动效 | 默认仅用透明度与位移，时长 120~320ms；`prefers-reduced-motion: reduce` 下全部退化为无动画 |
+| 品牌描线（v1.8.13） | 仅首页 `FIG.01` 的焦橙箭头允许用 SVG `stroke-dashoffset` 描线一次（约 420ms，无循环、不随标签切换重播）；其余动效仍只用透明度与位移；`prefers-reduced-motion: reduce` 下直接显示终态 |
 | 一次性入场（v1.7.46） | 首页工具卡逐张错落 rise（`--d` 40ms 递增）、轻提示与投放区淡入、工具面板**首次挂载**淡入（`.tabpanel.is-enter`，`animationend` 后摘除，切换不重播）——全部只播一次，不构成循环噪音 |
 | 悬停 | 卡片/列表项位移不超过 3px；不做夸张缩放 |
 | 标签关闭确认 | **两段式**：首次点击进入待确认态（关闭按钮变为危险色「确认关闭」），**3000ms** 超时复位，`Esc` 撤销；再次点击才执行关闭（与「删除预设」一致） |
@@ -2401,7 +2418,10 @@ export function instanceSessionKey(instance);  // 由 ctx.instance 推导实例�
 - 高亮渲染使用 **`requestAnimationFrame` 合并**（而非 180ms 防抖）：高亮必须逐键跟随输入，
   防抖会造成明显迟滞；§6 的 180ms 防抖针对的是「结果类实时计算」（如《文本行合并》的预览）。
   统计数字（行数 / 字符数 / 光标位置）同步即时更新。
-- 高亮层整层用**一次字符串拼接 + 一次赋值**渲染，不逐 token 建 DOM。
+- **首帧**高亮层用整层字符串拼接后一次赋值，不逐 token 建 DOM。之后（v1.8.13）按
+  「词法版本 + 覆盖标记」缓存逐逻辑行 HTML：文本、方言、校验开关未变时不重新分词/校验/配对；
+  光标移动且标记未变时直接复用画布；标记改变时只按行比较，**仅对 HTML 发生变化的 `.sf-line` 写入 `innerHTML`**，不整层替换。
+  统计、行首表、草稿写入与行号槽高度对齐仅在对应输入（文本/字号/行数）变化时执行，纯光标移动不得重复写 `sessionStorage` 或逐行测量高度。
 - **同一命中跨多个 token 时必须合并为一个标记元素**：`a.id` 这类命中会覆盖 `a` / `.` / `id`
   三个 token，若每个 token 段各套一个 `<mark>`，圆角与「当前命中」描边会被切断成多块。
   正确做法是按「同一标记覆盖的连续段」合并，只输出**一个** `<mark>`，其内部再按 token 分别着色。
@@ -2830,6 +2850,10 @@ export function instanceSessionKey(instance);
 - **块配对**：相邻的删除块与新增块按顺序一一配对（配对数 = `min(删除行数, 新增行数)`）得到「修改行」，
   其余为纯增 / 纯删；**只有配对行**才做行内细化。
 - **行内词级**：按「词 / 标点 / 空白」边界切分 token 序列后复用同一套差分；行字符数 > `MAX_INLINE_LINE_LEN` 时跳过。
+  **成本边界（v1.8.13）**：单次词级差异编辑距离上限 `MAX_WORD_DIFF_DISTANCE = 800`（低于行级 2000）；
+  每轮渲染只建一份 `createInlineDiffBudget()`，左右两侧共享，按行数（600）、合计字符（400000）与实际 Myers 工作量（8000000）扣减。
+  预算按对齐的「修改行」只算一次并缓存，左右只映射各自分段；搜索、当前命中切换、折叠开合不得重算。
+  预算耗尽后余下修改行退化为整行高亮，结果仍有效；统计条常驻说明「行内细化预算已用尽」，不把部分细化说成完整细化。
 - **统计口径**：新增 / 删除 / 修改 / 相同**行数**；
   **相似度 = 相同行数 ÷ max(左侧总行数, 右侧总行数)**，界面上须写成「相同 42 / 较大侧 50 = 84%」使口径可见。
 - **降级**：单侧行数 > `MAX_LINES` 或差异块数 > `MAX_DIFFS` 时降级为「整块替换」粗粒度结果。
@@ -2856,6 +2880,9 @@ export function instanceSessionKey(instance);
   行号槽显示行号与 `+` / `−` / `~` 标识。**明确排除 `contenteditable`**（粘贴、撤销、IME 与跨浏览器差异过大）。
 - 三层**字体、字号（`fontSize`）、行高、内边距、`tab-size: 4` 必须完全一致**；用 `--td-sbw`
   （`input.offsetWidth - input.clientWidth`）补偿滚动条宽度，保证软换行位置对齐。
+- **只构建当前有效视图（v1.8.13）**：并排编辑器与只读折叠视图互斥。每轮渲染只为可见方生成行 DOM，
+  隐藏方释放旧行节点，切回时整份重渲染；禁止在并排视图仍逐轮生成只读折叠层（或反之）。
+  静态展示模型（原始行、kind、行号映射、词级分段、语法 token）按文本/选项缓存；`currentBlock`、搜索与折叠状态变化不使其失效。
 - **行背景必须覆盖整行内容（v1.6.7，硬性）**：差异底色是画在**行盒**上的，而块盒**不会因为行内内容溢出而变宽**
   —— 长行（未软换行）只会「溢出」行盒，底色因此只画到容器宽度，**横向滚动到右侧后高亮缺失**（曾经的真实缺陷）。
   正确做法：**未软换行时**把**层**的宽度显式设为「内容宽度」
@@ -3011,6 +3038,7 @@ export function instanceSessionKey(instance);
 | 行尾符混用（CRLF / LF） | `ignoreLineEnding` 默认开启 → 视为相同；关闭时按原文判定 |
 | 末行无换行符 | 与有换行符的同一内容视为同一行；行数按实际行数计（不因末尾换行符多算一行） |
 | 单行超过 `MAX_INLINE_LINE_LEN` | 跳过行内词级细化，仅整行高亮 |
+| 行内细化达到行数/字符/工作量预算（v1.8.13） | 已完成的修改行保留词级标记；后续修改行整行高亮，统计条常驻提示预算已用尽，不判为整份行级降级 |
 | 长行 + 未软换行（v1.6.7） | 层宽 = 内容宽度，所有行盒随之铺满可滚动宽度：**横向滚到最右后长行与短行的底色都仍在** |
 | 软换行（v1.6.7） | 层的显式宽度被清掉，按容器宽度折行、不出现横向滚动条 |
 | 文本由超长改为较短（v1.6.7） | 层宽随之回收（量宽前先清旧宽度），不残留超宽的可滚动区域 |
@@ -3048,6 +3076,7 @@ export function instanceSessionKey(instance);
 /* diff-core.js */
 export const DEFAULT_CONFIG;
 export const CONTEXT_VALUES / MAX_LINES / MAX_DIFFS / MAX_INLINE_LINE_LEN;
+export const MAX_WORD_DIFF_DISTANCE / MAX_INLINE_WORD_DIFF_ROWS / MAX_INLINE_WORD_DIFF_CHARS / MAX_INLINE_WORD_DIFF_WORK;
 export function normalizeConfig(partial);
 export function configEquals(a, b);
 export function splitText(text, options);              // → { lines: string[], hasTrailingNewline }
@@ -3056,7 +3085,10 @@ export function diffLines(leftText, rightText, options);
 // → { rows: [{ left, right, kind: 'same'|'insert'|'delete'|'modify', leftNo, rightNo }],
 //     stats: { insert, delete, modify, same, similarity, base },
 //     blocks: [{ index, rowStart, rowEnd, kind }], degraded: false, reason: '' }
-export function diffWords(leftLine, rightLine, options);   // → { left: Seg[], right: Seg[] }，Seg = { text, changed }
+export function diffWords(leftLine, rightLine, options, budget?);   // → { left: Seg[], right: Seg[] }，Seg = { text, changed }
+export function createInlineDiffBudget(overrides?);        // 每轮渲染一份、左右共享的成本预算
+export function buildInlineDiffMap(rows, leftLines, rightLines, options, overrides?);
+// → { map: Map<rowIndex, { left: Seg[], right: Seg[] }>, budget }；每轮按对齐修改行只算一次
 export function foldRows(rows, context, expandedKeys);     // → [{ type:'rows'|'gap', rows?, count?, key? }]
 export function findMatches(text, query, options);         // → [{ line, start, end }]
 export function detectLanguage(text, languages);            // 自动识别（返回语言 id）
@@ -3082,7 +3114,9 @@ export function highlightSegments(line, languageId, wordSegments); // 语法着�
 
 ### 15.12 性能与降级
 
-- 行哈希 O(n)；前后缀剥离 O(n)；Myers O((N+M)·D)；渲染用 **rAF 合并**，一轮计算完成后一次性渲染，不做逐行 DOM 更新。
+- 行哈希 O(n)；前后缀剥离 O(n)；Myers O((N+M)·D)；渲染用 **rAF 合并**，一轮计算完成后一次性渲染。
+  行内词级差异必须受**共享成本预算**约束（v1.8.13，§15.3），不能只按行数做固定次数上限；普通行级路径不传预算，仍使用 `MAX_DIFFS`。
+  静态模型与词级结果缓存后，搜索/导航/折叠只更新展示状态；DOM 只为当前有效视图构建（§15.5）。
 - 高亮层拼接 HTML **必须** `escapeHtml`（§9.4），否则用户文本会破坏渲染。
 - 语法着色只在长度阈值内进行；超限、超行数、超差异数一律**降级并提示**，不做无界计算。
 
@@ -3510,6 +3544,9 @@ export function highlightSegments(line, languageId, wordSegments); // 语法着�
   **不触发历史写入**；编辑单元格、切换选中行、改选项同样只重绘不写库（§16.7）；重算只重建结果与分步区，
   其中**编辑选中行的单元格、切换选中行都必须连带刷新「结果行」**（结果行 + 分步 + 复制可用状态，v1.7.14）；
   **不重建输入框**（避免光标跳动）。
+  **变量表增量刷新（v1.8.13）**：变量名顺序与数据行数未变（表形状签名一致）时，`renderTable` 复用整张表 DOM，
+  只把外部数据（如首行公式取值预填）与现有输入框不同步的值写回，并刷新每行结果、非法态、公式取值标注与选中态；
+  列集合/顺序或行数变化时才整表重建并重新套用选区。公式只改常量、运算符时应为零输入框重建。
 
 ### 16.10 边界行为（必须保持）
 
@@ -3882,11 +3919,15 @@ export function renderMarkdown(text, options);
 | | `MAX_SHIFT` | 100000（推算步数上限） |
 | | 两段式确认超时 | 3000ms（「恢复内置预设」） |
 | | 状态行清除 | 4000ms |
-| `cn-holidays.js` | `COVERAGE_YEARS` | `[2024, 2025, 2026]`（内置官方日历数据覆盖范围，来源见 §14.4） |
+| `cn-holidays.js` | `COVERAGE_YEARS` | `[2024, 2025, 2026, 2027]`（内置官方日历数据覆盖范围，来源见 §14.4） |
 | `text-diff.js` / `diff-core.js` | `DEBOUNCE_MS` | 180（与既有工具一致） |
 | | `MAX_LINES` | 20000（单侧行数上限，超限降级为粗粒度对比） |
-| | `MAX_DIFFS` | 20000（差异块上限，超限降级） |
+| | `MAX_DIFFS` | 2000（行级 Myers 编辑距离上限，超限降级；文档旧值 20000 为漂移，v1.8.13 校正为代码值） |
 | | `MAX_INLINE_LINE_LEN` | 2000（超过此行字符数则跳过行内词级细化） |
+| | `MAX_WORD_DIFF_DISTANCE` | 800（单次行内词级差异编辑距离上限，v1.8.13） |
+| | `MAX_INLINE_WORD_DIFF_ROWS` | 600（每轮渲染共享的行内细化行数预算） |
+| | `MAX_INLINE_WORD_DIFF_CHARS` | 400000（每轮渲染共享的行内细化合计字符预算） |
+| | `MAX_INLINE_WORD_DIFF_WORK` | 8000000（每轮渲染共享的 Myers 工作量预算，按实际循环/复制扣减） |
 | | `MAX_FOLD_RENDER_ROWS` | 3000（折叠视图单次渲染行数上限） |
 | | `AUTO_VIEW_MIN_WIDTH` | 900（`view='auto'` 时并排视图所需的最小可用宽度） |
 | | `CONTEXT_VALUES` | `all` / `10` / `3` / `1` / `0`（`0` = 只看差异；非 `all` 为只读折叠视图） |

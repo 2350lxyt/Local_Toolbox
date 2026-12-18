@@ -495,6 +495,23 @@
 
 .hero__draft-art .hero__draft-accent {
   stroke: var(--accent);
+  /* v1.8.13：唯一的一笔品牌动作 —— FIG.01 焦橙箭头首次入场时描线一次，不循环。 */
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: hero-draft-draw 420ms var(--ease-out) 260ms forwards;
+}
+
+@keyframes hero-draft-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero__draft-art .hero__draft-accent {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
 }
 
 .hero__draft-note {

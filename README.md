@@ -460,6 +460,14 @@ python -m http.server 5173
 
 然后访问 <http://localhost:5173/>。
 
+## 回归测试
+
+性能预算与文档常量一致性测试只依赖 Node.js，无需安装依赖：
+
+```bash
+npm test
+```
+
 ## 新增一个工具（三步）
 
 1. **建目录与页面**：复制 `tools/text-line-merge/` 为 `tools/<工具 id>/`，

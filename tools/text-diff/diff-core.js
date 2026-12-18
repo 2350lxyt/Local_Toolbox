@@ -49,6 +49,12 @@ export const MAX_LINES = 20000;
 export const MAX_DIFFS = 2000;
 /** 行内词级细化的行长上限（字符） */
 export const MAX_INLINE_LINE_LEN = 2000;
+/** 单次行内词级差异的编辑距离上限（比行级更低：长行改动过大时整行高亮更可读，也更省时） */
+export const MAX_WORD_DIFF_DISTANCE = 800;
+/** 一轮渲染的行内细化预算：行数、合计字符数与 Myers 工作量（共享给左右两侧） */
+export const MAX_INLINE_WORD_DIFF_ROWS = 600;
+export const MAX_INLINE_WORD_DIFF_CHARS = 400000;
+export const MAX_INLINE_WORD_DIFF_WORK = 8000000;
 /** 超过此字符数关闭代码高亮（§13.6 同风格） */
 export const MAX_HIGHLIGHT_CHARS = 200000;
 /** 折叠视图单次渲染行数上限 */
@@ -200,7 +206,7 @@ export function hashLines(lines, options, shared) {
  * @returns {{ ok: boolean, ops?: Array<{ type: 'equal'|'delete'|'insert', a?: number, b?: number }> }}
  *   `ok === false` 表示编辑距离超过 `max`，调用方需降级。
  */
-export function myersDiff(a, b, max) {
+export function myersDiff(a, b, max, budget) {
   const n = a.length;
   const m = b.length;
   const limit = Math.min(Number.isFinite(max) ? max : MAX_DIFFS, n + m);
@@ -216,9 +222,20 @@ export function myersDiff(a, b, max) {
 
   let found = -1;
 
+  // budget 只用于行内细化：按真实工作量扣减（复制 trace + 每个 k 循环 + 匹配推进），
+  // 耗尽即如实返回 ok:false，由调用方退化为整行高亮。行级 diffLines 不传 budget，行为不变。
+  const spend = (units) => {
+    if (!budget) return true;
+    if (budget.remainingWork < units) return false;
+    budget.remainingWork -= units;
+    return true;
+  };
+
   for (let d = 0; d <= limit; d += 1) {
+    if (!spend(size)) return { ok: false, reason: "budget" };
     trace.push(v.slice());
     for (let k = -d; k <= d; k += 2) {
+      if (!spend(1)) return { ok: false, reason: "budget" };
       let x;
       if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) x = v[offset + k + 1];
       else x = v[offset + k - 1] + 1;
@@ -227,6 +244,7 @@ export function myersDiff(a, b, max) {
       while (x < n && y < m && a[x] === b[y]) {
         x += 1;
         y += 1;
+        if (!spend(1)) return { ok: false, reason: "budget" };
       }
 
       v[offset + k] = x;
@@ -238,7 +256,7 @@ export function myersDiff(a, b, max) {
     if (found >= 0) break;
   }
 
-  if (found < 0) return { ok: false };
+  if (found < 0) return { ok: false, reason: "limit" };
 
   // 回溯编辑脚本
   const ops = [];
@@ -490,17 +508,52 @@ export function tokenizeWords(line) {
 }
 
 /**
+ * 新建一份「一次渲染」的行内细化预算。预算是普通的调用方局部对象，不是模块级可变状态
+ * （R6）；左右两侧必须共享同一份，避免各算一遍造成双倍成本与不一致的降级边界。
+ */
+export function createInlineDiffBudget(overrides = {}) {
+  const maxRows = Number.isFinite(overrides.maxRows) ? Math.max(0, Math.floor(overrides.maxRows)) : MAX_INLINE_WORD_DIFF_ROWS;
+  const maxChars = Number.isFinite(overrides.maxChars) ? Math.max(0, overrides.maxChars) : MAX_INLINE_WORD_DIFF_CHARS;
+  const maxWork = Number.isFinite(overrides.maxWork) ? Math.max(0, overrides.maxWork) : MAX_INLINE_WORD_DIFF_WORK;
+  return {
+    maxRows,
+    maxChars,
+    maxWork,
+    maxDistance: Number.isFinite(overrides.maxDistance) ? Math.max(1, Math.floor(overrides.maxDistance)) : MAX_WORD_DIFF_DISTANCE,
+    usedRows: 0,
+    usedChars: 0,
+    remainingWork: maxWork,
+    exhausted: false,
+  };
+}
+
+/**
  * 行内词级差分：只对配对的「修改行」调用。
+ * @param {object} [budget] 可选的 createInlineDiffBudget() 结果；共享预算耗尽后本次返回 null。
  * @returns {{ left: Array<{text:string, changed:boolean}>, right: Array<{text:string, changed:boolean}> }|null}
  *   行过长或差异过大时返回 `null`（调用方退化为整行高亮）。
  */
-export function diffWords(leftLine, rightLine, options) {
+export function diffWords(leftLine, rightLine, options, budget) {
   const opts = normalizeConfig(options);
   const leftText = typeof leftLine === "string" ? leftLine : "";
   const rightText = typeof rightLine === "string" ? rightLine : "";
 
   if (!opts.inlineHighlight) return null;
   if (leftText.length > MAX_INLINE_LINE_LEN || rightText.length > MAX_INLINE_LINE_LEN) return null;
+  if (budget) {
+    if (budget.exhausted) return null;
+    if (budget.usedRows >= budget.maxRows) {
+      budget.exhausted = true;
+      return null;
+    }
+    const chars = leftText.length + rightText.length;
+    if (budget.usedChars + chars > budget.maxChars) {
+      budget.exhausted = true;
+      return null;
+    }
+    budget.usedRows += 1;
+    budget.usedChars += chars;
+  }
 
   const leftTokens = tokenizeWords(leftText);
   const rightTokens = tokenizeWords(rightText);
@@ -522,8 +575,17 @@ export function diffWords(leftLine, rightLine, options) {
   leftTokens.forEach((token) => leftIds.push(idOf(token)));
   rightTokens.forEach((token) => rightIds.push(idOf(token)));
 
-  const result = myersDiff(leftIds, rightIds, Math.max(200, Math.min(MAX_DIFFS, leftIds.length + rightIds.length)));
-  if (!result.ok) return null;
+  const maxDistance = budget && Number.isFinite(budget.maxDistance) ? budget.maxDistance : MAX_WORD_DIFF_DISTANCE;
+  const result = myersDiff(
+    leftIds,
+    rightIds,
+    Math.max(1, Math.min(maxDistance, leftIds.length + rightIds.length)),
+    budget
+  );
+  if (!result.ok) {
+    if (result.reason === "budget" && budget) budget.exhausted = true;
+    return null;
+  }
 
   const left = leftTokens.map((text) => ({ text, changed: false }));
   const right = rightTokens.map((text) => ({ text, changed: false }));
@@ -535,6 +597,40 @@ export function diffWords(leftLine, rightLine, options) {
   });
 
   return { left, right };
+}
+
+/**
+ * 为全部「修改行」计算一次行内差异，返回按对齐行号索引的共享结果。
+ * 左右两侧复用同一份结果（只做取值映射），一轮渲染只建一份预算。
+ * @param {Array} rows diffLines().rows
+ * @param {string[]} leftLines 左侧原始行文本
+ * @param {string[]} rightLines 右侧原始行文本
+ * @param {object} options 归一化或原始配置
+ * @param {object} [overrides] 预算覆盖（测试可传更小上限）
+ * @returns {{ map: Map<number,{left:Array,right:Array}>, budget: object }}
+ */
+export function buildInlineDiffMap(rows, leftLines, rightLines, options, overrides) {
+  const opts = normalizeConfig(options);
+  const budget = createInlineDiffBudget(overrides);
+  const map = new Map();
+  const list = Array.isArray(rows) ? rows : [];
+  const left = Array.isArray(leftLines) ? leftLines : [];
+  const right = Array.isArray(rightLines) ? rightLines : [];
+  if (!opts.inlineHighlight) return { map, budget };
+
+  for (let rowIndex = 0; rowIndex < list.length; rowIndex += 1) {
+    if (budget.exhausted) break;
+    const row = list[rowIndex];
+    if (!row || row.kind !== "modify" || row.left === null || row.right === null) continue;
+    const pair = diffWords(
+      left[row.left] === undefined ? "" : left[row.left],
+      right[row.right] === undefined ? "" : right[row.right],
+      opts,
+      budget
+    );
+    if (pair) map.set(rowIndex, pair);
+  }
+  return { map, budget };
 }
 
 /* ────────────────────────────────────────────────────────────────
